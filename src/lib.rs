@@ -38,7 +38,7 @@ use remotemedia_plugin_sdk::{FfiNodeBox, FfiNodeFactory, FfiNode_TO};
 
 use crate::arkit::{ArkitSmoother, BlendshapeFrame, ARKIT_52};
 use crate::audio2face::inference::{
-    Audio2FaceInference, AUDIO_BUFFER_LEN, NUM_CENTER_FRAMES, SKIN_SIZE,
+    Audio2FaceInference, AUDIO_BUFFER_LEN, NUM_CENTER_FRAMES, NUM_EMOTIONS, SKIN_SIZE,
 };
 use crate::audio2face::solver_trait::BlendshapeSolver;
 use crate::audio2face::{
@@ -121,10 +121,46 @@ pub struct Audio2FaceLipSyncConfig {
     /// audio chunks already arrive paced by playback.
     #[serde(default = "default_pace_realtime")]
     pub pace_realtime: bool,
+    /// Gains for single ARKit shapes of the output (after the solve),
+    /// e.g. `{"mouthLowerDown": 0}`. A name without its
+    /// `Left`/`Right` suffix covers both sides. Unknown names fail the load.
+    /// Use it to fit the output to a rig: on CC5 heads `mouthLowerDown`
+    /// (`Mouth_LowerLip_Depress_*`) bares the lower teeth at the weights the
+    /// model drives it to.
+    #[serde(default)]
+    pub arkit_gains: std::collections::BTreeMap<String, f32>,
 }
 
 fn default_pace_realtime() -> bool {
     true
+}
+
+/// [`Audio2FaceLipSyncConfig::arkit_gains`] as one gain per ARKit shape.
+pub fn arkit_gain_table(gains: &std::collections::BTreeMap<String, f32>) -> std::result::Result<[f32; ARKIT_52], String> {
+    let mut table = [1.0f32; ARKIT_52];
+    for (name, gain) in gains {
+        if !gain.is_finite() || *gain < 0.0 {
+            return Err(format!("arkitGains.{name}: {gain} is not a gain (>= 0)"));
+        }
+        // Compared without case or underscores: the plugin SDK's lenient
+        // params loader snake-cases map keys too (`mouthLowerDown` arrives
+        // as `mouth_lower_down`).
+        let norm = |s: &str| s.chars().filter(|c| *c != '_').collect::<String>().to_ascii_lowercase();
+        let want = norm(name);
+        let mut found = false;
+        for (i, n) in crate::arkit::ARKIT_BLENDSHAPE_NAMES.iter().enumerate() {
+            let n = norm(n);
+            let side_of = n.strip_suffix("left").or_else(|| n.strip_suffix("right"));
+            if n == want || side_of == Some(want.as_str()) {
+                table[i] = *gain;
+                found = true;
+            }
+        }
+        if !found {
+            return Err(format!("arkitGains: no ARKit shape {name:?}"));
+        }
+    }
+    Ok(table)
 }
 
 impl Default for Audio2FaceLipSyncConfig {
@@ -136,6 +172,7 @@ impl Default for Audio2FaceLipSyncConfig {
             use_gpu: false,
             smoothing_alpha: 0.0,
             pace_realtime: true,
+            arkit_gains: Default::default(),
         }
     }
 }
@@ -164,6 +201,8 @@ pub struct Audio2FaceLipSyncNode {
     speech_epoch: Arc<AtomicU64>,
     /// Real-time pacing anchor. `(wallclock_when_first_emitted, first_pts_ms)`.
     pace_anchor: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
+    /// [`Audio2FaceLipSyncConfig::arkit_gains`], one per ARKit shape.
+    gains: [f32; ARKIT_52],
 }
 
 impl Audio2FaceLipSyncNode {
@@ -205,8 +244,10 @@ impl Audio2FaceLipSyncNode {
         };
 
         let smoother = ArkitSmoother::new(config.smoothing_alpha);
+        let gains = arkit_gain_table(&config.arkit_gains).map_err(Error::Execution)?;
 
         Ok(Self {
+            gains,
             config,
             inference: Arc::new(Mutex::new(inference)),
             solver: Arc::new(Mutex::new(solver)),
@@ -234,6 +275,43 @@ impl Audio2FaceLipSyncNode {
     }
 }
 
+/// Audio2Face 3.x emotion conditioning for an emotion-tag emoji, in the
+/// model's order: amazement, anger, cheekiness, disgust, fear, grief, joy,
+/// outofbreath, pain, sadness. Unknown emoji are neutral (all zero).
+pub fn emotion_for_emoji(emoji: &str) -> [f32; NUM_EMOTIONS] {
+    const AMAZEMENT: usize = 0;
+    const ANGER: usize = 1;
+    const CHEEKINESS: usize = 2;
+    const DISGUST: usize = 3;
+    const FEAR: usize = 4;
+    const GRIEF: usize = 5;
+    const JOY: usize = 6;
+    const SADNESS: usize = 9;
+    let mut e = [0.0f32; NUM_EMOTIONS];
+    let set = |e: &mut [f32; NUM_EMOTIONS], pairs: &[(usize, f32)]| {
+        for &(i, v) in pairs {
+            e[i] = v;
+        }
+    };
+    match emoji.trim_end_matches('\u{fe0f}') {
+        "😊" | "☺" => set(&mut e, &[(JOY, 0.5)]),
+        "🙂" => set(&mut e, &[(JOY, 0.25)]),
+        "😄" | "😁" | "😃" | "😀" => set(&mut e, &[(JOY, 0.9), (CHEEKINESS, 0.3)]),
+        "😂" | "🤣" => set(&mut e, &[(JOY, 1.0), (CHEEKINESS, 0.5)]),
+        "🤩" => set(&mut e, &[(JOY, 0.7), (AMAZEMENT, 0.5)]),
+        "😉" | "😏" => set(&mut e, &[(CHEEKINESS, 0.7), (JOY, 0.3)]),
+        "😮" | "😲" | "😯" => set(&mut e, &[(AMAZEMENT, 0.8)]),
+        "🤔" => set(&mut e, &[(CHEEKINESS, 0.15)]),
+        "😢" | "😞" | "😔" => set(&mut e, &[(SADNESS, 0.7)]),
+        "😭" => set(&mut e, &[(GRIEF, 0.8), (SADNESS, 0.5)]),
+        "😠" | "😡" => set(&mut e, &[(ANGER, 0.7)]),
+        "😨" | "😰" => set(&mut e, &[(FEAR, 0.7)]),
+        "🤢" | "😖" => set(&mut e, &[(DISGUST, 0.6)]),
+        _ => {}
+    }
+    e
+}
+
 /// Run inference + solve for one window and return the emitted
 /// `RuntimeData::Json` envelopes. Free-standing (not a method) so it
 /// can be moved into `tokio::task::spawn_blocking` from
@@ -249,6 +327,7 @@ fn run_window_blocking(
     bs_config: &BlendshapeConfig,
     animator_config: &AnimatorSkinConfig,
     data: &BlendshapeData,
+    gains: &[f32; ARKIT_52],
 ) -> Result<Vec<RuntimeData>> {
     let identity_idx = identity.one_hot_index();
     let out = {
@@ -268,7 +347,7 @@ fn run_window_blocking(
     let mut last_pts: u64 = 0;
     for f in 0..NUM_CENTER_FRAMES {
         let skin_frame = &out.skin_flat[f * SKIN_SIZE..(f + 1) * SKIN_SIZE];
-        let arkit = skin_frame_to_arkit(
+        let mut arkit = skin_frame_to_arkit(
             skin_frame,
             solver_guard.as_mut(),
             &mut smoother_guard,
@@ -276,6 +355,9 @@ fn run_window_blocking(
             animator_config,
             data,
         );
+        for (w, g) in arkit.iter_mut().zip(gains) {
+            *w = (*w * g).clamp(0.0, 1.0);
+        }
         let pts_ms = window_start_ms + (f as f64 * frame_ms_step) as u64;
         if first_pts.is_none() {
             first_pts = Some(pts_ms);
@@ -401,6 +483,15 @@ impl AsyncStreamingNode for Audio2FaceLipSyncNode {
         if let RuntimeData::Json(v) = &data {
             if v.get("kind").and_then(|k| k.as_str()) == Some("barge_in") {
                 self.barge();
+                return Ok(0);
+            }
+            // Emotion envelope ({kind: "emotion", emoji}, EmotionExtractorNode):
+            // conditions the following speech; emits nothing.
+            if v.get("kind").and_then(|k| k.as_str()) == Some("emotion") {
+                let emoji = v.get("emoji").and_then(|e| e.as_str()).unwrap_or("");
+                let emotion = emotion_for_emoji(emoji);
+                tracing::debug!(target: "lipsync.bs", emoji, ?emotion, "audio2face emotion");
+                self.inference.lock().set_emotion(emotion);
                 return Ok(0);
             }
         }
@@ -574,6 +665,7 @@ impl AsyncStreamingNode for Audio2FaceLipSyncNode {
             let animator_config = Arc::clone(&self.animator_config);
             let data = Arc::clone(&self.data);
             let identity = self.config.identity;
+            let gains = self.gains;
             let outputs = tokio::task::spawn_blocking(move || {
                 run_window_blocking(
                     &window,
@@ -585,6 +677,7 @@ impl AsyncStreamingNode for Audio2FaceLipSyncNode {
                     &bs_config,
                     &animator_config,
                     &data,
+                    &gains,
                 )
             })
             .await
@@ -724,6 +817,45 @@ impl AsyncStreamingNode for Audio2FaceLipSyncNode {
 #[allow(dead_code)]
 fn _audio_samples_as_slice_witness(s: &AudioSamples) -> &[f32] {
     s.as_slice()
+}
+
+#[cfg(test)]
+mod gain_tests {
+    use super::*;
+
+    #[test]
+    fn gains_name_shapes_or_both_sides_and_reject_the_rest() {
+        let names = crate::arkit::ARKIT_BLENDSHAPE_NAMES;
+        let idx = |n: &str| names.iter().position(|x| *x == n).unwrap();
+        let table = arkit_gain_table(&[("mouthLowerDown".to_string(), 0.0), ("jawOpen".to_string(), 1.5)].into()).unwrap();
+        assert_eq!(table[idx("mouthLowerDownLeft")], 0.0);
+        assert_eq!(table[idx("mouthLowerDownRight")], 0.0);
+        assert_eq!(table[idx("jawOpen")], 1.5);
+        assert_eq!(table.iter().filter(|g| **g != 1.0).count(), 3, "nothing else changes");
+        assert_eq!(arkit_gain_table(&Default::default()).unwrap(), [1.0; ARKIT_52]);
+        assert!(arkit_gain_table(&[("mouthLowerLip".to_string(), 0.0)].into()).is_err(), "typo");
+        assert!(arkit_gain_table(&[("jawOpen".to_string(), -1.0)].into()).is_err());
+        let cfg: Audio2FaceLipSyncConfig =
+            serde_json::from_value(serde_json::json!({"bundlePath": "x", "arkitGains": {"mouthLowerDown": 0}})).unwrap();
+        assert_eq!(cfg.arkit_gains["mouthLowerDown"], 0.0);
+    }
+
+    #[test]
+    fn gains_survive_the_plugin_sdks_params_loader() {
+        // The factory parses params with the SDK's lenient loader, which
+        // snake-cases map keys: `mouthLowerDown` arrives as `mouth_lower_down`.
+        let cfg: Audio2FaceLipSyncConfig = remotemedia_plugin_sdk::params::deserialize_params(
+            r#"{"bundlePath": "x", "arkitGains": {"mouthLowerDown": 0, "jawOpen": 1.2}}"#,
+        )
+        .unwrap();
+        let table = arkit_gain_table(&cfg.arkit_gains).expect("the loaded names still resolve");
+        let names = crate::arkit::ARKIT_BLENDSHAPE_NAMES;
+        let idx = |n: &str| names.iter().position(|x| *x == n).unwrap();
+        assert_eq!(table[idx("mouthLowerDownLeft")], 0.0);
+        assert_eq!(table[idx("mouthLowerDownRight")], 0.0);
+        assert_eq!(table[idx("jawOpen")], 1.2);
+        assert_eq!(table.iter().filter(|g| **g != 1.0).count(), 3);
+    }
 }
 
 #[cfg(test)]

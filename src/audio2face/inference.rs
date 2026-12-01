@@ -96,9 +96,25 @@ pub struct Audio2FaceInference {
     /// across calls. Cached to avoid regenerating per inference; the
     /// model's "diffusion" denoising uses the same noise field.
     noise: Vec<f32>,
+    /// Emotion conditioning applied to every center frame, in the model's
+    /// `params.emotions` order (amazement, anger, cheekiness, disgust,
+    /// fear, grief, joy, outofbreath, pain, sadness). Zero is neutral.
+    emotion: [f32; NUM_EMOTIONS],
 }
 
 impl Audio2FaceInference {
+    /// Condition the following windows on `emotion` (each 0..=1, model
+    /// order as on the field). Persists until changed; not reset by
+    /// [`Self::reset_state`], since a barge-in does not change the mood.
+    pub fn set_emotion(&mut self, emotion: [f32; NUM_EMOTIONS]) {
+        self.emotion = emotion.map(|v| v.clamp(0.0, 1.0));
+    }
+
+    /// The current emotion conditioning.
+    pub fn emotion(&self) -> [f32; NUM_EMOTIONS] {
+        self.emotion
+    }
+
     /// Build an inference object from `network.onnx` on disk.
     ///
     /// When `use_gpu` is true the EP fallback list is
@@ -158,6 +174,7 @@ impl Audio2FaceInference {
             session,
             gru_state,
             noise,
+            emotion: [0.0; NUM_EMOTIONS],
         })
     }
 
@@ -190,8 +207,8 @@ impl Audio2FaceInference {
         let mut identity = vec![0.0f32; NUM_IDENTITIES];
         identity[identity_index] = 1.0;
 
-        // 3. Emotion (zero = neutral; future: thread emotion in via `infer_with_emotion`).
-        let emotion = vec![0.0f32; 1 * NUM_CENTER_FRAMES * NUM_EMOTIONS];
+        // 3. Emotion: the current conditioning on every center frame (zero = neutral).
+        let emotion: Vec<f32> = (0..NUM_CENTER_FRAMES).flat_map(|_| self.emotion).collect();
 
         // 4. GRU input — clone the carried state.
         let input_latents = self.gru_state.clone();
