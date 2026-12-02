@@ -33,6 +33,10 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["plugin-export"]
 plugin-export = []
+# ONNX Runtime's CUDA execution provider (`useGpu`). Without it a GPU request falls back to the CPU, where one
+# 1 s window takes ~0.4-0.9 s instead of tens of ms. The prebuilt runtime is chosen by ORT_CUDA_VERSION (12 or
+# 13) at build time; at run time the matching cudart / cuBLAS / cuFFT and cuDNN 9 DLLs must be on PATH.
+cuda = ["ort/cuda"]
 
 # Path-3 hand-rolled plugin: depends ONLY on the skinny
 # `remotemedia-plugin-sdk` umbrella. Does NOT link `remotemedia-core` —

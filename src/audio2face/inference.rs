@@ -129,14 +129,22 @@ impl Audio2FaceInference {
     /// is what makes the per-window blendshape burst feel ≈
     /// continuous to a viewer (one batch every ~250 ms with stride
     /// shrinkage, instead of every 1000 ms).
-    pub fn load(model_path: impl AsRef<Path>, use_gpu: bool) -> Result<Self> {
+    pub fn load(model_path: impl AsRef<Path>, use_gpu: bool, gpu_device_id: i32) -> Result<Self> {
         let providers: Vec<ExecutionProviderDispatch> = if use_gpu {
             tracing::info!(
                 target: "audio2face",
+                gpu_device_id,
                 "Audio2Face: requesting GPU execution providers (CUDA → CoreML → CPU fallback)"
             );
+            if cfg!(not(any(feature = "cuda", target_os = "macos"))) {
+                tracing::warn!(
+                    target: "audio2face",
+                    "Audio2Face: useGpu is set but this build has no CUDA execution provider (the \
+                     audio2face-plugin `cuda` feature); lip sync runs on the CPU, ~0.4-0.9 s per 1 s window"
+                );
+            }
             vec![
-                CUDAExecutionProvider::default().build(),
+                CUDAExecutionProvider::default().with_device_id(gpu_device_id).build(),
                 CoreMLExecutionProvider::default().build(),
                 CPUExecutionProvider::default().build(),
             ]
@@ -170,12 +178,26 @@ impl Audio2FaceInference {
         // Pre-generate the Box-Muller noise tensor.
         let noise = generate_gaussian_noise(NOISE_TENSOR_LEN, NOISE_SEED);
 
-        Ok(Self {
+        let mut this = Self {
             session,
             gru_state,
             noise,
             emotion: [0.0; NUM_EMOTIONS],
-        })
+        };
+        if use_gpu {
+            // The first run on a GPU provider sets it up (cuDNN handles, kernel selection): ~0.6 s on CUDA against
+            // ~0.1 s after. Pay that here, at load, not on the first reply's first mouth shape, which the renderer
+            // holds the reply's audio for.
+            let started = std::time::Instant::now();
+            this.infer(&[0.0; AUDIO_BUFFER_LEN], 0)?;
+            this.reset_state();
+            tracing::info!(
+                target: "audio2face",
+                warmup_ms = started.elapsed().as_millis() as u64,
+                "Audio2Face: warmed up"
+            );
+        }
+        Ok(this)
     }
 
     /// Run one inference pass.

@@ -178,6 +178,7 @@ impl BlendshapeFrame {
 /// - typical `alpha ∈ [0.1, 0.4]` matches persona-engine's per-axis tunings.
 ///
 /// First frame passes through unchanged (no `prev` to mix with).
+#[derive(Debug, Clone)]
 pub struct ArkitSmoother {
     alpha: f32,
     prev: [f32; ARKIT_52],

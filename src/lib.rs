@@ -111,6 +111,8 @@ pub struct Audio2FaceLipSyncConfig {
     /// Whether to use GPU execution providers (CUDA → CoreML → CPU
     /// fallback when true; CPU-only when false).
     pub use_gpu: bool,
+    /// CUDA device for `use_gpu` (the CUDA index, as `nvidia-smi` lists it).
+    pub gpu_device_id: i32,
     /// Uniform EMA alpha applied to the 52-D ARKit vector before
     /// emission. `0.0` = no smoothing (passthrough).
     pub smoothing_alpha: f32,
@@ -121,6 +123,15 @@ pub struct Audio2FaceLipSyncConfig {
     /// audio chunks already arrive paced by playback.
     #[serde(default = "default_pace_realtime")]
     pub pace_realtime: bool,
+    /// Show the first second of each utterance (after a `speech_end` or a
+    /// barge) before all of it has arrived: every this many ms of new
+    /// audio, infer on the partial window (zero-padded like the tail at a
+    /// `speech_end`) and emit the faces for the audio in hand; the full
+    /// window then emits only the faces not shown yet. A partial inference
+    /// leaves the model, solver and smoother state as it found them. `0`
+    /// (default) waits for the full 1 s window. A renderer that holds the
+    /// speech until its first face (cc-render) starts that much sooner.
+    pub partial_window_ms: u64,
     /// Gains for single ARKit shapes of the output (after the solve),
     /// e.g. `{"mouthLowerDown": 0}`. A name without its
     /// `Left`/`Right` suffix covers both sides. Unknown names fail the load.
@@ -170,8 +181,10 @@ impl Default for Audio2FaceLipSyncConfig {
             identity: Audio2FaceIdentity::Claire,
             solver: SolverChoice::Pgd,
             use_gpu: false,
+            gpu_device_id: 0,
             smoothing_alpha: 0.0,
             pace_realtime: true,
+            partial_window_ms: 0,
             arkit_gains: Default::default(),
         }
     }
@@ -203,6 +216,35 @@ pub struct Audio2FaceLipSyncNode {
     pace_anchor: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
     /// [`Audio2FaceLipSyncConfig::arkit_gains`], one per ARKit shape.
     gains: [f32; ARKIT_52],
+    /// The first window of an utterance, shown in parts
+    /// ([`Audio2FaceLipSyncConfig::partial_window_ms`]).
+    first_window: Arc<Mutex<FirstWindow>>,
+}
+
+/// Progress through the first window of an utterance.
+#[derive(Debug, Clone, Copy)]
+struct FirstWindow {
+    /// The next window starts an utterance (after load, a barge or a
+    /// `speech_end`).
+    pending: bool,
+    /// Faces with `pts_ms` below this were already shown from partial windows.
+    shown_until_ms: Option<u64>,
+    /// Buffered samples at the last partial inference.
+    shown_samples: usize,
+}
+
+impl Default for FirstWindow {
+    fn default() -> Self {
+        Self { pending: true, shown_until_ms: None, shown_samples: 0 }
+    }
+}
+
+/// One inference to run: a full window, or a partial first window whose
+/// faces are shown up to `until_ms`.
+struct WindowJob {
+    window: Vec<f32>,
+    start_ms: u64,
+    partial_until_ms: Option<u64>,
 }
 
 impl Audio2FaceLipSyncNode {
@@ -218,7 +260,8 @@ impl Audio2FaceLipSyncNode {
             .map_err(|e| Error::Execution(format!("animator skin config: {e}")))?;
         let data = BlendshapeData::load(paths.bs_skin_npz(), paths.model_data_npz(), &bs_config)
             .map_err(|e| Error::Execution(format!("blendshape data: {e}")))?;
-        let inference = Audio2FaceInference::load(paths.network_onnx(), config.use_gpu)?;
+        let inference =
+            Audio2FaceInference::load(paths.network_onnx(), config.use_gpu, config.gpu_device_id)?;
 
         let solver: Box<dyn BlendshapeSolver + Send> = match config.solver {
             SolverChoice::Pgd => Box::new(PgdBlendshapeSolver::new(
@@ -259,6 +302,7 @@ impl Audio2FaceLipSyncNode {
             cum_window_ms: Arc::new(AtomicU64::new(0)),
             speech_epoch: Arc::new(AtomicU64::new(0)),
             pace_anchor: Arc::new(Mutex::new(None)),
+            first_window: Arc::new(Mutex::new(FirstWindow::default())),
         })
     }
 
@@ -272,6 +316,7 @@ impl Audio2FaceLipSyncNode {
         self.audio_buffer.lock().clear();
         self.cum_window_ms.store(0, Ordering::Release);
         *self.pace_anchor.lock() = None;
+        *self.first_window.lock() = FirstWindow::default();
     }
 }
 
@@ -625,7 +670,8 @@ impl AsyncStreamingNode for Audio2FaceLipSyncNode {
         // so audio2face runs at ≤1× the audio rate.
         const STRIDE: usize = AUDIO_BUFFER_LEN;
         const STRIDE_MS: u64 = 1000;
-        let windows: Vec<Vec<f32>> = {
+        let partial_step = (self.config.partial_window_ms as usize) * 16;
+        let jobs: Vec<WindowJob> = {
             let mut buf = self.audio_buffer.lock();
 
             // If upstream stamped a content-time pts on this chunk
@@ -647,14 +693,46 @@ impl AsyncStreamingNode for Audio2FaceLipSyncNode {
             while buf.len() >= AUDIO_BUFFER_LEN {
                 let window: Vec<f32> = buf[..AUDIO_BUFFER_LEN].to_vec();
                 buf.drain(..STRIDE);
-                ws.push(window);
+                let start_ms = self.cum_window_ms.fetch_add(STRIDE_MS, Ordering::AcqRel);
+                ws.push(WindowJob { window, start_ms, partial_until_ms: None });
+            }
+            // The first window of an utterance, not complete yet: show what
+            // is in hand every `partial_step` samples of new audio.
+            if ws.is_empty() && !flush && partial_step > 0 {
+                let mut first = self.first_window.lock();
+                if first.pending && buf.len() >= first.shown_samples + partial_step {
+                    first.shown_samples = buf.len();
+                    let start_ms = self.cum_window_ms.load(Ordering::Acquire);
+                    ws.push(WindowJob {
+                        window: buf.clone(),
+                        start_ms,
+                        partial_until_ms: Some(start_ms + buf.len() as u64 * 1000 / 16000),
+                    });
+                }
             }
             ws
         };
 
         let mut emitted = usize::from(!flush);
-        for window in windows {
-            let window_start_ms = self.cum_window_ms.fetch_add(STRIDE_MS, Ordering::AcqRel);
+        for WindowJob { window, start_ms: window_start_ms, partial_until_ms } in jobs {
+            // Faces below `from_ms` were shown from partial windows; a partial
+            // window shows them only up to the audio it had. A full window
+            // ends the first one.
+            let (from_ms, until_ms) = {
+                let mut first = self.first_window.lock();
+                let from_ms = if first.pending { first.shown_until_ms.unwrap_or(0) } else { 0 };
+                match partial_until_ms {
+                    Some(until) => {
+                        first.shown_until_ms = Some(until);
+                        (from_ms, until)
+                    }
+                    None => {
+                        *first = FirstWindow { pending: false, shown_until_ms: None, shown_samples: 0 };
+                        (from_ms, if flush { tail_end_ms } else { u64::MAX })
+                    }
+                }
+            };
+            let snapshot = partial_until_ms.is_some();
             // Move ONNX inference + the PGD/BVLS solver onto tokio's
             // blocking thread pool so the worker stays free to drain
             // sibling tasks.
@@ -667,7 +745,17 @@ impl AsyncStreamingNode for Audio2FaceLipSyncNode {
             let identity = self.config.identity;
             let gains = self.gains;
             let outputs = tokio::task::spawn_blocking(move || {
-                run_window_blocking(
+                // A partial window must not advance the model's GRU, the
+                // solver's temporal pull or the smoother: the full window
+                // runs from the same state.
+                let saved = snapshot.then(|| {
+                    (
+                        inference.lock().save_gru_state(),
+                        solver.lock().save_temporal(),
+                        smoother.lock().clone(),
+                    )
+                });
+                let outputs = run_window_blocking(
                     &window,
                     window_start_ms,
                     identity,
@@ -678,7 +766,13 @@ impl AsyncStreamingNode for Audio2FaceLipSyncNode {
                     &animator_config,
                     &data,
                     &gains,
-                )
+                );
+                if let Some((gru, temporal, smooth)) = saved {
+                    inference.lock().restore_gru_state(&gru)?;
+                    solver.lock().restore_temporal(&temporal);
+                    *smoother.lock() = smooth;
+                }
+                outputs
             })
             .await
             .map_err(|e| {
@@ -690,8 +784,7 @@ impl AsyncStreamingNode for Audio2FaceLipSyncNode {
                 return Ok(emitted);
             }
             for mut out in outputs {
-                if flush
-                    && matches!(&out, RuntimeData::Json(v) if v["pts_ms"].as_u64().is_some_and(|pts| pts >= tail_end_ms))
+                if matches!(&out, RuntimeData::Json(v) if v["pts_ms"].as_u64().is_some_and(|pts| pts < from_ms || pts >= until_ms))
                 {
                     continue;
                 }
@@ -788,6 +881,8 @@ impl AsyncStreamingNode for Audio2FaceLipSyncNode {
         }
         if let Some(marker) = end_marker {
             self.cum_window_ms.store(tail_end_ms, Ordering::Release);
+            // The next utterance starts a first window again.
+            *self.first_window.lock() = FirstWindow::default();
             callback(marker)?;
             emitted += 1;
         }
@@ -896,6 +991,87 @@ mod speech_tests {
         node.barge();
         for stale in [input, marker] {
             assert_eq!(node.process_streaming(stale, None, |_| panic!("stale speech leaked after cancellation")).await.unwrap(), 0);
+        }
+    }
+
+    /// Feed `ms` of a voice-like signal in 64 ms chunks (then a speech_end),
+    /// returning each face's (pts_ms, arkit) and how much audio had been fed
+    /// when it came out.
+    async fn faces_for(node: &Audio2FaceLipSyncNode, ms: usize) -> Vec<(u64, Vec<f64>, usize)> {
+        let total = ms * 16;
+        let signal: Vec<f32> = (0..total)
+            .map(|i| {
+                let t = i as f32 / 16000.0;
+                let envelope = (t * 3.0 * std::f32::consts::TAU).sin().abs();
+                envelope * (0.3 * (t * 180.0 * std::f32::consts::TAU).sin() + 0.1 * (t * 1100.0 * std::f32::consts::TAU).sin())
+            })
+            .collect();
+        let mut faces = Vec::new();
+        let mut fed = 0usize;
+        for chunk in signal.chunks(1024) {
+            let pts_us = fed as u64 * 1_000_000 / 16000;
+            fed += chunk.len();
+            let input = RuntimeData::Audio {
+                samples: AudioSamples::Vec(chunk.to_vec()),
+                sample_rate: 16000, channels: 1, stream_id: None,
+                timestamp_us: None, arrival_ts_us: None,
+                metadata: Some(serde_json::json!({"speech_epoch":0, "pts_us":pts_us})),
+            };
+            let fed_ms = fed / 16;
+            node.process_streaming(input, None, |out| {
+                if let RuntimeData::Json(v) = &out {
+                    if let Some(arkit) = v.get("arkit_52").and_then(|a| a.as_array()) {
+                        faces.push((v["pts_ms"].as_u64().unwrap(), arkit.iter().map(|x| x.as_f64().unwrap()).collect(), fed_ms));
+                    }
+                }
+                Ok(())
+            }).await.unwrap();
+        }
+        let marker = RuntimeData::Json(serde_json::json!({
+            "kind":"speech_end", "speech_epoch":0, "pts_us": total as u64 * 1000 / 16
+        }));
+        node.process_streaming(marker, None, |out| {
+            if let RuntimeData::Json(v) = &out {
+                if let Some(arkit) = v.get("arkit_52").and_then(|a| a.as_array()) {
+                    faces.push((v["pts_ms"].as_u64().unwrap(), arkit.iter().map(|x| x.as_f64().unwrap()).collect(), usize::MAX));
+                }
+            }
+            Ok(())
+        }).await.unwrap();
+        faces
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AUDIO2FACE_TEST_BUNDLE"]
+    async fn partial_first_window_shows_faces_early_and_leaves_the_full_window_unchanged() {
+        let load = |partial_window_ms| Audio2FaceLipSyncNode::load(Audio2FaceLipSyncConfig {
+            bundle_path: std::env::var("AUDIO2FACE_TEST_BUNDLE").unwrap().into(),
+            // CPU: CUDA kernels are not bit-for-bit deterministic run to run,
+            // and this compares exact values.
+            use_gpu: false,
+            pace_realtime: false,
+            partial_window_ms,
+            ..Default::default()
+        }).unwrap();
+        let whole = load(0);
+        let parts = load(200);
+        // Two utterances: the second must start a first window again.
+        for utterance in 0..2 {
+            let reference = faces_for(&whole, 1500).await;
+            let shown = faces_for(&parts, 1500).await;
+            let pts = |f: &[(u64, Vec<f64>, usize)]| f.iter().map(|x| x.0).collect::<Vec<_>>();
+            // Same faces at the same times: in order, none missing, none twice.
+            assert_eq!(pts(&shown), pts(&reference), "utterance {utterance}");
+            // Without partial windows the first face needs the whole second.
+            assert!(reference[0].2 >= 1000, "utterance {utterance}: {}", reference[0].2);
+            assert!(shown[0].2 <= 256, "utterance {utterance}: first face after {} ms of audio", shown[0].2);
+            // Faces from full windows are exactly the reference: the partial
+            // windows left the model, solver and smoother as they were.
+            let first_full = shown.iter().position(|f| f.2 >= 1000).unwrap();
+            assert!(first_full > 0);
+            for (a, b) in shown[first_full..].iter().zip(&reference[first_full..]) {
+                assert_eq!(a.1, b.1, "utterance {utterance}: face at {} ms differs", a.0);
+            }
         }
     }
 }
